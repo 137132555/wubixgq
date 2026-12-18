@@ -457,11 +457,65 @@ def _run_cmd(args):
 
 
 def _kill_process(name):
-    _run_cmd(["taskkill", "/F", "/IM", name])
+    """快速结束指定映像名的进程（Toolhelp 快照 + TerminateProcess，无子进程开销）。"""
+    if os.name != "nt":
+        return
+    try:
+        TH32CS_SNAPPROCESS = 0x00000002
+        PROCESS_TERMINATE = 0x0001
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", ctypes.c_ulong),
+                ("cntUsage", ctypes.c_ulong),
+                ("th32ProcessID", ctypes.c_ulong),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", ctypes.c_ulong),
+                ("cntThreads", ctypes.c_ulong),
+                ("th32ParentProcessID", ctypes.c_ulong),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", ctypes.c_ulong),
+                ("szExeFile", ctypes.c_wchar * 260),
+            ]
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+        kernel32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+        kernel32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+        snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == ctypes.c_void_p(-1).value:
+            return
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            if not kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+                return
+            target = name.lower()
+            while True:
+                exe = entry.szExeFile.lower() if entry.szExeFile else ""
+                if exe == target:
+                    h = kernel32.OpenProcess(PROCESS_TERMINATE, False, entry.th32ProcessID)
+                    if h:
+                        kernel32.TerminateProcess(h, 0)
+                        kernel32.CloseHandle(h)
+                if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                    break
+        finally:
+            kernel32.CloseHandle(snap)
+    except Exception:
+        pass
 
 
 def _write_phrase_binary_to_system(content):
-    """把已构建好的短语二进制内容写入系统短语词库（v1/v2）。"""
+    """把已构建好的短语二进制内容写入系统短语词库（v1/v2）。
+
+    短语文件位于用户目录，通常可直接覆盖写入（无权限/占用问题），
+    仅在失败时才回退到「结束输入法进程 → 重试」的慢路径。
+    """
     appdata = os.environ.get("APPDATA")
     if not appdata:
         return None, "写入系统短语词库失败"
@@ -469,37 +523,26 @@ def _write_phrase_binary_to_system(content):
     path_v1 = os.path.join(chs_dir, "ChsWubiEUDPv1.lex")
     path_v2 = os.path.join(chs_dir, "ChsWubiEUDPv2.lex")
 
-    for _ in range(10):
-        _kill_process("ctfmon.exe")
-        _kill_process("ChsIME.exe")
-        for p in (path_v1, path_v2):
-            try:
-                if os.path.exists(p):
-                    os.remove(p)
-            except OSError:
-                pass
-        if not os.path.exists(path_v1) and not os.path.exists(path_v2):
-            break
-        time.sleep(1)
-
     try:
         os.makedirs(chs_dir, exist_ok=True)
     except OSError:
         pass
 
-    for p in (path_v1, path_v2):
-        try:
-            with open(p, "wb"):
-                pass
-        except OSError:
-            return None, "写入系统短语词库失败"
-
-    try:
+    def _write():
         with open(path_v2, "wb") as f:
             f.write(content)
         shutil.copyfile(path_v2, path_v1)
+
+    try:
+        _write()
     except OSError:
-        return None, "写入系统短语词库失败"
+        _kill_process("ctfmon.exe")
+        _kill_process("ChsIME.exe")
+        time.sleep(0.1)
+        try:
+            _write()
+        except OSError as e:
+            return None, "写入系统短语词库失败：%s" % e
 
     return True, None
 
@@ -606,7 +649,8 @@ def build_lex_binary(entries):
     code_order.sort()
 
     table_offset = 0xA8
-    records = b""
+    records = []
+    byte_len = 0
     alpha_index = [0] * 26
     prev_alpha = ord('a') - 1
 
@@ -615,20 +659,23 @@ def build_lex_binary(entries):
         while prev_alpha < first_ord:
             prev_alpha += 1
             if prev_alpha <= ord('z'):
-                alpha_index[prev_alpha - ord('a')] = len(records)
+                alpha_index[prev_alpha - ord('a')] = byte_len
         for word, weight in code_words[code]:
-            records += _lex_record(code, word, weight)
+            rec = _lex_record(code, word, weight)
+            records.append(rec)
+            byte_len += len(rec)
 
     while prev_alpha < ord('z'):
         prev_alpha += 1
-        alpha_index[prev_alpha - ord('a')] = len(records)
+        alpha_index[prev_alpha - ord('a')] = byte_len
 
-    file_size = table_offset + len(records)
+    body = b"".join(records)
+    file_size = table_offset + byte_len
     header = (LEX_MAGIC
               + struct.pack("<HHiiii", 1, 1, 0x40, table_offset, file_size, 0x78563412)
               + b"\x00" * 36)
     alpha_bin = struct.pack("<26i", *alpha_index)
-    return header + alpha_bin + records
+    return header + alpha_bin + body
 
 
 def _grant_write(path):
@@ -645,7 +692,11 @@ def _restore_owner(path):
 
 
 def write_system_lex(binary):
-    """把二进制码表写入系统码表文件（ChsWubiNew.lex 与 ChsWubi.lex）。"""
+    """把二进制码表写入系统码表文件（ChsWubiNew.lex 与 ChsWubi.lex）。
+
+    快路径：系统码表通常已对 Administrators 授予完全控制，管理员进程可直接覆写；
+    仅在无权限时才回退到「takeown + icacls 授权 → 写 → 恢复所有者」的慢路径。
+    """
     windir = os.environ.get("WINDIR", r"C:\Windows")
     chs = os.path.join(windir, "InputMethod", "CHS")
     targets = [os.path.join(chs, "ChsWubiNew.lex"),
@@ -653,17 +704,20 @@ def write_system_lex(binary):
 
     _kill_process("ctfmon.exe")
     _kill_process("ChsIME.exe")
-    time.sleep(0.4)
 
     for p in targets:
-        _grant_write(p)
         try:
             with open(p, "wb") as f:
                 f.write(binary)
-        except OSError as e:
+        except OSError:
+            _grant_write(p)
+            try:
+                with open(p, "wb") as f:
+                    f.write(binary)
+            except OSError as e:
+                _restore_owner(p)
+                return None, "写入系统码表失败（需要管理员权限）：%s" % e
             _restore_owner(p)
-            return None, "写入系统码表失败（需要管理员权限）：%s" % e
-        _restore_owner(p)
     return True, None
 
 
