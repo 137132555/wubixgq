@@ -460,10 +460,8 @@ def _kill_process(name):
     _run_cmd(["taskkill", "/F", "/IM", name])
 
 
-def save_to_system(phrase_text):
-    if not phrase_text:
-        return None, "输入文本为空"
-
+def _write_phrase_binary_to_system(content):
+    """把已构建好的短语二进制内容写入系统短语词库（v1/v2）。"""
     appdata = os.environ.get("APPDATA")
     if not appdata:
         return None, "写入系统短语词库失败"
@@ -496,9 +494,6 @@ def save_to_system(phrase_text):
         except OSError:
             return None, "写入系统短语词库失败"
 
-    phrase_array = parse_phrase_text(phrase_text)
-    content = _build_phrase_binary(phrase_array)
-
     try:
         with open(path_v2, "wb") as f:
             f.write(content)
@@ -507,6 +502,14 @@ def save_to_system(phrase_text):
         return None, "写入系统短语词库失败"
 
     return True, None
+
+
+def save_to_system(phrase_text):
+    if not phrase_text:
+        return None, "输入文本为空"
+    phrase_array = parse_phrase_text(phrase_text)
+    content = _build_phrase_binary(phrase_array)
+    return _write_phrase_binary_to_system(content)
 
 
 def install_to_system(phrase_text):
@@ -700,6 +703,57 @@ def install_lex_merge(grid_words):
 
     binary = build_lex_binary(new_entries)
     return write_system_lex(binary)
+
+
+def _utf16_units(s):
+    return len(s.encode("utf-16-le")) // 2
+
+
+def sync_grid_to_phrase(grid_words):
+    """页1安装后的同步：把网格里的候选同时写入系统短语（EUDP）。
+
+    对 grid_words 里的每个编码：短语词库中该编码的候选也改成同样的词（顺序为 1..n）；
+    空列表则把该编码从短语词库删掉。这样页1/页2两边看到的数据一致。
+    """
+    path = get_wubi_udp_primary_path()
+    phrase_map = {}
+    if path and os.path.exists(path):
+        phrase_map, err = load_map(path)
+        if phrase_map is None:
+            return None, err
+
+    for code, words in grid_words.items():
+        if words:
+            phrase_map[code] = [[w, i, _utf16_units(w)] for i, w in enumerate(words, 1)]
+        else:
+            phrase_map.pop(code, None)
+
+    arr = []
+    for code, phrases in phrase_map.items():
+        for text, candidate, _units in phrases:
+            arr.append([code, text, candidate])
+
+    content = _build_phrase_binary(arr)
+    return _write_phrase_binary_to_system(content)
+
+
+def sync_phrase_text_to_lex(phrase_text):
+    """页2安装后的同步：把文本短语里出现的编码同时写进系统码表。
+
+    每个编码的候选词按文本中的候选位置排序后作为码表候选（权重 = 候选顺序 1..n）。
+    """
+    phrase_array = parse_phrase_text(phrase_text)
+    by_code = {}
+    for code, text, order in phrase_array:
+        by_code.setdefault(code, []).append(
+            (int(order) if order else 1, decode_text(text)))
+
+    grid_words = {}
+    for code, items in by_code.items():
+        items.sort(key=lambda x: x[0])
+        grid_words[code] = [w for _, w in items]
+
+    return install_lex_merge(grid_words)
 
 
 def build_char_code_map(records):
@@ -975,6 +1029,10 @@ class LexQueryFrame(tk.Frame):
             ret, err = install_lex_merge(grid_words)
             if not ret:
                 raise RuntimeError(err or "安装到系统码表失败")
+            # 同步写进系统短语，保证页1/页2 两边数据一致
+            ret, err = sync_grid_to_phrase(grid_words)
+            if not ret:
+                raise RuntimeError(err or "同步系统短语失败")
             return True
 
         _run_async(self.root, worker, self._install_done)
@@ -984,7 +1042,7 @@ class LexQueryFrame(tk.Frame):
         if not ret:
             messagebox.showerror(APP_TITLE, err or "安装到系统码表失败", parent=self)
         else:
-            self.status.config(text="已安装到系统码表")
+            self.status.config(text="已安装到系统码表，并同步写入系统短语")
 
 
 # --------------------------------------------------------------------------- #
@@ -1168,6 +1226,10 @@ class PhraseFrame(tk.Frame):
             ret, err = install_to_system(text)
             if not ret:
                 raise RuntimeError(err or "安装短语遇到未知错误")
+            # 同步写进系统码表，保证页1/页2 两边数据一致
+            ret, err = sync_phrase_text_to_lex(text)
+            if not ret:
+                raise RuntimeError(err or "同步系统码表失败")
             return True
 
         _run_async(self.root, worker, self._save_done)
@@ -1177,7 +1239,7 @@ class PhraseFrame(tk.Frame):
         if not ret:
             self._tip(err or "安装短语遇到未知错误")
         else:
-            self._tip("更新成功，如果不能输入请按 WIN + 空格键切换一下输入法即可")
+            self._tip("更新成功（已同步码表），如果不能输入请按 WIN + 空格键切换一下输入法即可")
 
     def save_file(self):
         path = filedialog.asksaveasfilename(
