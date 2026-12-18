@@ -40,6 +40,7 @@ import shutil
 import queue
 import threading
 import subprocess
+import ctypes
 
 try:
     import winreg
@@ -658,7 +659,7 @@ def write_system_lex(binary):
                 f.write(binary)
         except OSError as e:
             _restore_owner(p)
-            return None, "写入系统码表失败：%s" % e
+            return None, "写入系统码表失败（需要管理员权限）：%s" % e
         _restore_owner(p)
     return True, None
 
@@ -840,6 +841,10 @@ class LexQueryFrame(tk.Frame):
         self.last_input = ""   # 上一次查询时输入框 A 的内容（小写，初始为空）
         self._busy = False
         self._build_ui()
+
+        if os.name == "nt" and not is_admin():
+            self.status.config(
+                text="提示：当前不是管理员，安装到系统码表会失败（请以管理员身份运行程序）")
 
     def _build_ui(self):
         # 顶部：输入框 A（左）+ 按钮（右）
@@ -1407,10 +1412,40 @@ def selftest():
     return True
 
 
+def is_admin():
+    """当前进程是否以管理员（已提权）权限运行。"""
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def elevate_self():
+    """以管理员身份重新启动本程序（UAC 提权）。
+
+    成功发起提权启动返回 True（之后当前进程应直接退出）。
+    用户取消 UAC 或提权失败返回 False。
+    """
+    try:
+        params = subprocess.list2cmdline([os.path.abspath(__file__)] + sys.argv[1:])
+        rc = ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", sys.executable, params,
+            os.path.dirname(os.path.abspath(__file__)), 1)
+        return rc > 32
+    except Exception:
+        return False
+
+
 def main():
     if "--selftest" in sys.argv:
         selftest()
         return
+    # 系统码表（C:\Windows\InputMethod\CHS\ChsWubiNew.lex）属于 TrustedInstaller，
+    # 只有管理员能写；原版 wubi-lex 在 main.aardio 顶部用 //RUNAS// 要求管理员权限。
+    # 这里启动时自动请求 UAC 提权（用户取消时仍可按非管理员继续，只是页1安装会失败）。
+    if os.name == "nt" and not is_admin():
+        if elevate_self():
+            return
     MainApp().run()
 
 
