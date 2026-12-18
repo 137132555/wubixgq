@@ -1,0 +1,7 @@
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 运行时生成的窗口位置 / 编辑器配置
+win-location.txt
