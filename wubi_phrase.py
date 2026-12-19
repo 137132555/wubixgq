@@ -8,7 +8,7 @@
 
     页面1「码表」：查询系统码表 / 合并安装到系统码表（4 个前缀 × 9 个候选）
     页面2「短语」：读取系统短语 / 安装到系统短语（对应原 phrase.aardio）
-    页面3「赞助」：一行字（感谢赞助）
+    页面3「组合短语」：文本框 + 组合插入 / 替换 / 删除（对系统短语词库 EUDP 操作）
 
 对应关系（wubi-lex-master 源码 → 本文件）：
     dlg/dict/phrase.aardio       —— PhraseFrame（短语页面）
@@ -810,6 +810,138 @@ def sync_phrase_text_to_lex(phrase_text):
     return install_lex_merge(grid_words)
 
 
+# --------------------------------------------------------------------------- #
+# 页面3：组合短语 —— 对系统短语词库做 组合插入 / 替换 / 删除
+# --------------------------------------------------------------------------- #
+
+def parse_combo_lines(text):
+    """解析组合短语文本：每行 编码<Tab>候选词<Tab>候选词位置。
+
+    返回 (items, errors)：items 为 [(code, word, position), ...]。
+    """
+    items = []
+    errors = []
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) < 3:
+            parts = line.split(None, 2)
+        if len(parts) < 3:
+            errors.append("第 %d 行格式不对（应为 编码<Tab>候选词<Tab>候选词位置）：%s"
+                          % (lineno, line))
+            continue
+        code = parts[0].strip().lower()
+        word = parts[1].strip()
+        pos_s = parts[2].strip()
+        if not re.fullmatch(r"[a-z]{1,4}", code):
+            errors.append("第 %d 行编码不对：%s" % (lineno, code))
+            continue
+        if not word:
+            errors.append("第 %d 行候选词为空" % lineno)
+            continue
+        try:
+            pos = int(pos_s)
+        except ValueError:
+            errors.append("第 %d 行候选位置不是数字：%s" % (lineno, pos_s))
+            continue
+        if pos < 1:
+            errors.append("第 %d 行候选位置必须 >= 1" % lineno)
+            continue
+        items.append((code, decode_text(word), pos))
+    return items, errors
+
+
+def _phrase_units(s):
+    return len(s.encode("utf-16-le")) // 2
+
+
+def _combo_insert(phrase_map, items):
+    """组合插入：在候选位置 pos 插入新词，原来 pos 及之后的候选整体后移一位。"""
+    for code, word, pos in items:
+        lst = phrase_map.setdefault(code, [])
+        for e in lst:
+            if e[1] >= pos:
+                e[1] = min(e[1] + 1, 255)
+        lst.append([word, pos, _phrase_units(word)])
+    return phrase_map
+
+
+def _combo_replace(phrase_map, items):
+    """替换：按（编码 + 候选词位置）匹配，用文本里的新词替换旧词。"""
+    for code, word, pos in items:
+        for e in phrase_map.get(code, []):
+            if e[1] == pos:
+                e[0] = word
+                e[2] = _phrase_units(word)
+    return phrase_map
+
+
+def _combo_delete(phrase_map, items):
+    """删除：按（编码 + 候选词）匹配删除；其余候选的候选词位置数字保持不动。"""
+    for code, word, pos in items:
+        lst = phrase_map.get(code)
+        if not lst:
+            continue
+        keep = [e for e in lst if e[0] != word]
+        if keep:
+            phrase_map[code] = keep
+        else:
+            phrase_map.pop(code, None)
+    return phrase_map
+
+
+def apply_combo_operation(operation, text):
+    """对系统短语词库执行组合操作：insert / replace / delete。返回 (ok, message)。"""
+    items, errors = parse_combo_lines(text)
+    if errors:
+        return None, "\n".join(errors[:10])
+    if not items:
+        return None, "文本框为空（每行格式：编码<Tab>候选词<Tab>候选词位置）"
+
+    path = get_wubi_udp_primary_path()
+    phrase_map = {}
+    if path and os.path.exists(path):
+        phrase_map, err = load_map(path)
+        if phrase_map is None:
+            return None, err
+
+    if operation == "insert":
+        _combo_insert(phrase_map, items)
+        verb = "插入"
+    elif operation == "replace":
+        _combo_replace(phrase_map, items)
+        verb = "替换"
+    elif operation == "delete":
+        _combo_delete(phrase_map, items)
+        verb = "删除"
+    else:
+        return None, "未知操作：%s" % operation
+
+    arr = []
+    for code, phrases in phrase_map.items():
+        phrases.sort(key=lambda e: e[1])
+        for text_, candidate, _units in phrases:
+            arr.append([code, text_, candidate])
+
+    content = _build_phrase_binary(arr)
+    ret, err = _write_phrase_binary_to_system(content)
+    if not ret:
+        return None, err or "写入系统短语词库失败"
+
+    # 和页2安装一致：同步写进系统码表，保证页1/页2 两边数据一致
+    grid_words = {}
+    for code, phrases in phrase_map.items():
+        ordered = sorted(phrases, key=lambda p: p[1])
+        grid_words[code] = [p[0] for p in ordered]
+    ret, err = install_lex_merge(grid_words)
+    if not ret:
+        return None, err or "同步系统码表失败"
+
+    return True, "已%s %d 条" % (verb, len(items))
+
+
 def build_char_code_map(records):
     """单字 → 最长的、长度 >= 2 的按键编码（对应 lexFile.getCachCharCodes）。"""
     m = {}
@@ -1411,15 +1543,140 @@ class PhraseFrame(tk.Frame):
 
 
 # --------------------------------------------------------------------------- #
-# 页面3：赞助
+# 页面3：组合短语（文本框 + 组合插入 / 替换 / 删除）
 # --------------------------------------------------------------------------- #
 
-class SponsorFrame(tk.Frame):
+class ComboPhraseFrame(tk.Frame):
     def __init__(self, parent, root):
         super().__init__(parent, bg="#ffffff")
         self.root = root
-        tk.Label(self, text="感谢赞助", bg="#ffffff", fg="#3c3f41",
-                 font=("Microsoft YaHei", 18, "bold")).pack(expand=True)
+        self._busy = False
+        self._build_ui()
+
+    def _build_ui(self):
+        self.grid_rowconfigure(1, weight=1)
+        self.grid_columnconfigure(0, weight=1)
+
+        tip = tk.Label(
+            self,
+            text="把 .txt 文件拖到下面的文本框（每行：编码<Tab>候选词<Tab>候选词位置）",
+            anchor="w", bg="#ffffff", fg="#3c3f41", font=("Microsoft YaHei", 9))
+        tip.grid(row=0, column=0, sticky="w", padx=16, pady=(12, 6))
+
+        editor = tk.Frame(self, bg="#ffffff")
+        editor.grid(row=1, column=0, sticky="nsew", padx=16)
+        editor.grid_rowconfigure(0, weight=1)
+        editor.grid_columnconfigure(0, weight=1)
+
+        self.text = tk.Text(editor, wrap="none", undo=True,
+                            font=("Microsoft YaHei", 11), relief="solid", bd=1)
+        self.text.grid(row=0, column=0, sticky="nsew")
+        vscroll = tk.Scrollbar(editor, orient="vertical", command=self.text.yview)
+        vscroll.grid(row=0, column=1, sticky="ns")
+        hscroll = tk.Scrollbar(editor, orient="horizontal", command=self.text.xview)
+        hscroll.grid(row=1, column=0, sticky="ew")
+        self.text.configure(yscrollcommand=vscroll.set, xscrollcommand=hscroll.set)
+        self.text.bind("<Tab>", self._on_tab)
+
+        bottom = tk.Frame(self, bg="#ffffff")
+        bottom.grid(row=2, column=0, sticky="ew", padx=16, pady=(8, 12))
+        bottom.grid_columnconfigure(0, weight=1)
+
+        self.status = tk.Label(bottom, text="", anchor="w", bg="#ffffff",
+                               fg="#3c3f41", font=("Microsoft YaHei", 9))
+        self.status.grid(row=0, column=0, sticky="w")
+
+        self.btnFile = tk.Button(bottom, text="选择文件", width=10,
+                                 command=self.choose_file,
+                                 font=("Microsoft YaHei", 10))
+        self.btnFile.grid(row=0, column=1, padx=(6, 0))
+
+        self.btnInsert = tk.Button(bottom, text="组合插入", width=10,
+                                   command=lambda: self.apply("insert"),
+                                   font=("Microsoft YaHei", 10, "bold"),
+                                   fg="#ffffff", bg="#42a875",
+                                   activebackground="#359166",
+                                   activeforeground="#ffffff", relief="flat")
+        self.btnInsert.grid(row=0, column=2, padx=(6, 0))
+
+        self.btnReplace = tk.Button(bottom, text="替换", width=8,
+                                    command=lambda: self.apply("replace"),
+                                    font=("Microsoft YaHei", 10))
+        self.btnReplace.grid(row=0, column=3, padx=(6, 0))
+
+        self.btnDelete = tk.Button(bottom, text="删除", width=8,
+                                   command=lambda: self.apply("delete"),
+                                   font=("Microsoft YaHei", 10))
+        self.btnDelete.grid(row=0, column=4, padx=(6, 0))
+
+        if HAS_DND:
+            try:
+                self.text.drop_target_register(DND_FILES)
+                self.text.dnd_bind("<<Drop>>", self._on_drop)
+            except Exception:
+                pass
+
+    def _on_tab(self, event):
+        self.text.insert(tk.INSERT, "\t")
+        return "break"
+
+    def _get_text(self):
+        return self.text.get("1.0", "end-1c")
+
+    def _on_drop(self, event):
+        files = self.root.tk.splitlist(event.data)
+        if files:
+            self.load_text_file(files[0])
+
+    def choose_file(self):
+        path = filedialog.askopenfilename(
+            title="选择组合短语文本文件",
+            filetypes=[("文本文件", "*.txt"), ("所有文件", "*.*")])
+        if path:
+            self.load_text_file(path)
+
+    def load_text_file(self, path):
+        try:
+            content = read_text_file(path)
+        except OSError as e:
+            messagebox.showerror(APP_TITLE, "打开文件失败：%s" % e, parent=self)
+            return
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", content)
+        self.status.config(text="已载入：%s" % os.path.basename(path))
+
+    def _set_busy(self, busy, text=""):
+        self._busy = busy
+        state = "disabled" if busy else "normal"
+        for b in (self.btnFile, self.btnInsert, self.btnReplace, self.btnDelete):
+            b.config(state=state)
+        if text:
+            self.status.config(text=text)
+
+    def apply(self, operation):
+        if self._busy:
+            return
+        text = self._get_text()
+        if not text.strip():
+            messagebox.showinfo(
+                APP_TITLE, "文本框为空：请先拖入 .txt 文件或粘贴内容", parent=self)
+            return
+        self._set_busy(True, "正在处理…")
+
+        def worker():
+            ok, msg = apply_combo_operation(operation, text)
+            if not ok:
+                raise RuntimeError(msg)
+            return msg
+
+        _run_async(self.root, worker, self._apply_done)
+
+    def _apply_done(self, msg, err):
+        self._set_busy(False)
+        if err:
+            messagebox.showerror(APP_TITLE, err, parent=self)
+        else:
+            self.status.config(text=msg)
 
 
 # --------------------------------------------------------------------------- #
@@ -1438,11 +1695,11 @@ class MainApp:
 
         self.lex_frame = LexQueryFrame(self.notebook, self.root)
         self.phrase_frame = PhraseFrame(self.notebook, self.root)
-        self.sponsor_frame = SponsorFrame(self.notebook, self.root)
+        self.combo_frame = ComboPhraseFrame(self.notebook, self.root)
 
         self.notebook.add(self.lex_frame, text="码表")
         self.notebook.add(self.phrase_frame, text="短语")
-        self.notebook.add(self.sponsor_frame, text="赞助")
+        self.notebook.add(self.combo_frame, text="组合短语")
 
         self._apply_initial_geometry()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
