@@ -5,3 +5,6 @@ __pycache__/
 
 # 运行时生成的窗口位置 / 编辑器配置
 win-location.txt
+
+# WubiLex 码表缓存（首次运行自动下载）
+lex_cache/
