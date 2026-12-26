@@ -1,6 +1,6 @@
 # 五笔修改器
 
-以[aardio / wubi-lex](https://github.com/aardio/wubi-lex)为底使用DeepSeek-V4 flash,使用 Python 做程序语言，按照个人想法修改了一些效果的五笔工具
+以[aardio / wubi-lex](https://github.com/aardio/wubi-lex)为底使用WorkBuddy DeepSeek-V4 flash,使用 Python 做程序语言，按照个人想法修改了一些效果的五笔工具
 
 提供码表合并安装、系统短语读写、组合短语编辑，以及一个可批量转换多种形码 / 五笔方案词库的脚本 `wubi_convert.py`。
 
