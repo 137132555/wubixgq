@@ -13,7 +13,7 @@
 
 ## 下载
 
-前往 [Releases](https://github.com/137132555/-/releases) 下载 `wubi-helper.exe`，双击运行即可。安装码表 / 短语需要管理员权限，程序启动时会自动请求 UAC 提权。
+前往 [Releases](https://github.com/137132555/wubixgq/releases) 下载 `wubi-helper.exe`，双击运行即可。安装码表 / 短语需要管理员权限，程序启动时会自动请求 UAC 提权。
 
 > 系统要求：Windows 10 1703 及以上（系统短语词库格式限制）。
 
