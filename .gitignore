@@ -8,3 +8,10 @@ win-location.txt
 
 # WubiLex 码表缓存（首次运行自动下载）
 lex_cache/
+
+# PyInstaller 打包产物
+build/
+dist/
+
+# 本地会话 / 工作记录
+.workbuddy/

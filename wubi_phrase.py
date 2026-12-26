@@ -1028,8 +1028,15 @@ def save_editor_text(text):
         pass
 
 
+def _app_dir():
+    """程序所在目录（打包为 exe 后取 exe 所在目录，而不是临时解压目录）。"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
 def _location_file():
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "win-location.txt")
+    return os.path.join(_app_dir(), "win-location.txt")
 
 
 # --------------------------------------------------------------------------- #
@@ -1800,10 +1807,15 @@ def elevate_self():
     用户取消 UAC 或提权失败返回 False。
     """
     try:
-        params = subprocess.list2cmdline([os.path.abspath(__file__)] + sys.argv[1:])
+        if getattr(sys, "frozen", False):
+            exe = os.path.abspath(sys.executable)
+            params = subprocess.list2cmdline(sys.argv[1:])
+        else:
+            exe = sys.executable
+            params = subprocess.list2cmdline(
+                [os.path.abspath(__file__)] + sys.argv[1:])
         rc = ctypes.windll.shell32.ShellExecuteW(
-            None, "runas", sys.executable, params,
-            os.path.dirname(os.path.abspath(__file__)), 1)
+            None, "runas", exe, params, _app_dir(), 1)
         return rc > 32
     except Exception:
         return False
